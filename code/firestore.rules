@@ -1,0 +1,290 @@
+rules_version = '2';
+
+// MiPing Firestore 보안 규칙 (로드맵 §10)
+//
+// 이 파일을 고쳤으면 규칙 테스트도 돌린다 — rules-test/ (로드맵 §10-4):
+//   firebase emulators:exec --only firestore "node --test rules-test/"
+//
+// 전제: 카카오 로그인 → signInWithKakao 함수 → Custom Token → request.auth.uid = "kakao_<회원번호>".
+// ⚠️ 그 신분증(Phase 2)이 없으면 여기 있는 규칙이 전부 거부되어 앱이 멈춘다.
+//
+// 접근 권한은 rooms.memberUids 배열로 판단한다 — 서브컬렉션은 역방향 검색이 안 되므로
+// "내가 든 방"을 찾는 유일한 방법이고, 규칙의 판단 근거도 이 배열이다. (docs/erd.md)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    function roomData(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+
+    // 방 문서를 읽어 그 방의 멤버인지 본다. (서브컬렉션 규칙에서 씀)
+    function isMemberOf(roomId) {
+      return me() in roomData(roomId).memberUids;
+    }
+
+    // 추천(투표)을 받는 구간인지. 확정 뒤에 표가 바뀌면 집계가 흔들린다.
+    //
+    // 🔴 **`calculateMidpoint` 함수가 후보를 방에 저장할 때 VOTING으로 올린다**
+    // (functions/midpoint_callable.js의 `saveMidpoint`, 2026-08-19). 그래서 이 조건이
+    // 곧 *"후보가 나온 뒤에만 추천이 열린다"* 다 — 그전까지는 추천할 대상 자체가 없다.
+    function isVotingOpen(roomId) {
+      return roomData(roomId).status == 'VOTING';
+    }
+
+    // 한 사람이 추천할 수 있는 후보 수. 앱의 `Room.maxRecommendations`와 **같은 값이어야
+    // 한다** — 앱에서만 막으면 앱을 거치지 않는 호출로 6곳을 다 추천해 추천수가 의미를 잃고,
+    // 여기만 막으면 앱은 열어주는데 이유 없이 실패한다(정원 검사와 같은 이중 방어).
+    function maxRecommendations() {
+      return 3;
+    }
+
+    match /rooms/{roomId} {
+
+      // 🔴 **클라이언트는 방 문서를 쓰지 않는다**(2026-08-24). 만들기·입장·약속 정하기가
+      // 전부 Cloud Function으로 갔다(functions/room_write.js · room_write_service.dart).
+      //
+      // 예전에는 `allow create`(방 만들기)와 `allow update`(isJoining·isSettingMeeting)가
+      // 열려 있었는데, 그중 `isJoining()`이 **초대코드를 검사하지 않아** roomId만 알면
+      // 코드 없이 가입됐다. 쓰기를 안 열면 기본 거부이므로 그 구멍이 통째로 사라진다.
+      //
+      // ⚠️ 정원 검사가 이제 서버 한 곳뿐이다(room_write.js의 joinRoomByCodeCore).
+      //    규칙에 있던 이중 방어를 잃는 대가이고, functions/room_write.test.js가 대신
+      //    지킨다 — `maxParticipants` 필드가 없는 옛 방 케이스까지 거기서 덮는다.
+
+      // 내가 들어가 있는 방만 문서로 읽는다.
+      allow get: if signedIn() && me() in resource.data.memberUids;
+
+      // 목록은 **내 방만**이다 — where('memberUids', arrayContains: 내uid).
+      //
+      // 🔴 **`request.query.limit == 1` 특례를 제거했다.** '코드로 입장'이
+      // `where('inviteCode', ...)`를 써야 해서 열어 뒀던 것인데, 규칙은 where의 *필드*를
+      // 볼 수 없어서 **임의 필드 쿼리가 전부 통과했다** —
+      // `where('name', isEqualTo: '캡스톤').limit(1)`로 남의 방 문서를 하나씩 훑을 수 있고
+      // 그 문서에는 `inviteCode`가 들어 있었다. 코드로 방을 찾는 일은 이제
+      // `joinRoomByCode` 함수가 하고, 그 함수는 roomId를 돌려주지 않는다.
+      allow list: if signedIn() && me() in resource.data.memberUids;
+
+      // 만들기·수정·삭제는 규칙을 안 쓴다 → 기본 거부. 전부 함수가 한다:
+      //   createRoom · joinRoomByCode · setMeeting (functions/room_write.js)
+      //   leaveRoom (functions/leave_room.js — 마지막 한 명이 나가면 방을 통째로 지운다)
+
+      match /participants/{participantUid} {
+        // ⚠️ 내 문서는 멤버가 아니어도 읽을 수 있게 남겨 둔다.
+        //
+        // 원래 이유("코드로 입장이 들어가기 전에 내 문서로 중복을 확인한다")는 입장이
+        // 서버로 가면서 사라졌다. 그래도 닫지 않는 이유는 둘이다: (a) 열려 있어도 노출되는
+        // 것은 **자기 문서뿐**이고, (b) 닫으면 *"들어가려면 읽어야 하고 읽으려면 멤버여야
+        // 하는"* 순환 버그의 유일한 회귀 그물을 잃는다(로드맵 §10-2 — 실기기에서야 잡혔다).
+        allow get: if signedIn() && (participantUid == me() || isMemberOf(roomId));
+
+        // 참여자 목록(친구 목록 화면)은 방 멤버만.
+        allow list: if signedIn() && isMemberOf(roomId);
+
+        // 🔴 **생성은 클라이언트에게 열지 않는다**(2026-08-24) → 기본 거부.
+        //
+        // 예전에는 `participantUid == me()`만 보고 열어 줬는데, 그게 **방에 가입하지 않은
+        // 사람이 roomId만 알면 자기 문서를 심을 수 있는** 구멍이었다. `checked`를 빼면 앱과
+        // 서버가 참석으로 읽어(기본값 true) 비회원 좌표가 중간지점을 끌어당겼다.
+        //
+        // 참여자 문서는 이제 서버만 만든다 — `createRoom`(방장) · `joinRoomByCode`(입장),
+        // 둘 다 `memberUids` 갱신과 **한 트랜잭션**이라 둘이 어긋날 수가 없다.
+
+        // 내 문서의 **정해진 필드만** 고친다.
+        //
+        // 🔴 **남의 문서 예외가 사라졌다.** 예전에는 새 약속의 참석 초기화 때문에 방 멤버가
+        // 남의 `checked: false`를 쓸 수 있었는데, 그 틈으로 **아무 멤버나 남을 임의로 불참
+        // 처리**할 수 있었다. 초기화는 이제 `setMeeting` 함수가 트랜잭션으로 한다.
+        //
+        // ⚠️ **`affectedKeys()`로 본다 — `keys()`로 보면 안 된다.** `keys().hasOnly(...)`는
+        //    문서 **전체**를 검사하므로, 죽은 필드가 남아 있는 기존 문서가 전부 수정 불가가
+        //    된다(실측: `ready` 26개 · `pinned` 13개 — functions/tools/audit_rooms.mjs).
+        //
+        // ⚠️ **타입도 `get(키, 기본값)`으로 본다.** `request.resource.data.startLat is number`
+        //    처럼 직접 참조하면 그 필드가 아예 없는 옛 문서에서 평가가 실패해 **그 문서는
+        //    통째로 수정 불가**가 된다.
+        //
+        // ⚠️ **null을 허용해야 한다.** '주소 비우기'는 필드를 지우는 게 아니라 **실제 null을
+        //    쓴다**(room_repository.dart의 `updateParticipant`). `is string`만 요구하면
+        //    비우기가 막힌다.
+        //
+        // ⚠️ `nickname`에 길이 상한을 넣지 않는다. 연필 팝업의 TextField에 `maxLength`가
+        //    없어서(member_edit_dialog.dart) 상한을 걸면 긴 닉네임이 이유 없이 저장 실패한다.
+        //    서버 경로(`MAX_NICKNAME`)와 갈리는 것은 알고 있는 대가다.
+        function validParticipantEdit() {
+          let edited = request.resource.data.diff(resource.data).affectedKeys();
+          let after = request.resource.data;
+          return edited.hasOnly([
+                   'nickname', 'startAddress', 'startLat', 'startLng',
+                   'transportMode', 'checked',
+                 ])
+                 // joinedAt은 목록에 없다 — 있으면 입장 순서(= 팔레트 칸)를 조작할 수 있다.
+                 && (!edited.hasAny(['nickname'])
+                     || (after.get('nickname', '') is string
+                         && after.get('nickname', '').size() > 0))
+                 && (!edited.hasAny(['startAddress'])
+                     || after.get('startAddress', null) == null
+                     || after.get('startAddress', null) is string)
+                 && (!edited.hasAny(['startLat'])
+                     || after.get('startLat', null) == null
+                     || after.get('startLat', null) is number)
+                 && (!edited.hasAny(['startLng'])
+                     || after.get('startLng', null) == null
+                     || after.get('startLng', null) is number)
+                 && (!edited.hasAny(['transportMode'])
+                     || after.get('transportMode', '') in ['publicTransit', 'car'])
+                 && (!edited.hasAny(['checked'])
+                     || after.get('checked', null) is bool);
+        }
+
+        allow update: if signedIn()
+                      && participantUid == me()
+                      && isMemberOf(roomId)
+                      && validParticipantEdit()
+                      // 참석을 켠 문서는 반드시 좌표를 함께 가진다. 위치를 비우는 저장은
+                      // 앱이 checked도 false로 내리지만, 규칙이 마지막 불변조건을 지킨다.
+                      && (request.resource.data.get('checked', true) != true
+                          || (request.resource.data.get('startLat', null) is number
+                              && request.resource.data.get('startLng', null) is number));
+
+        // 퇴장도 클라이언트에게 열지 않는다 → 기본 거부.
+        //
+        // 🔴 열면 **반쪽짜리 나가기**가 된다. 참여자 문서를 지워도 `memberUids`는 그대로라
+        // 여전히 멤버로 취급되고(규칙이 그 배열을 본다), 반대로 배열에서 빠지는 순간
+        // 자기 문서를 지울 권한도 사라진다. 둘을 한 번에 해야 해서 `leaveRoom` 함수가 한다.
+      }
+
+      // 방 전체가 나눠 쓰는 **중간지점 후보 6곳**(2026-08-19, docs/midpoint-room-shared.md).
+      // 문서는 `midpoint/current` 하나뿐이고, `calculateMidpoint` 함수만 쓴다.
+      //
+      // 🔴 **쓰기를 열면 남이 가짜 후보를 방에 심는다.** 계산 결과 캐시(`results`)를 닫아 둔
+      // 것과 같은 이유인데, 여기는 화면이 직접 보여주는 값이라 더 직접적이다.
+      match /midpoint/{docId} {
+        allow get, list: if signedIn() && isMemberOf(roomId);
+      }
+
+      // `candidates` — **더 쓰지 않는 컬렉션이다**(2026-08-19). 각자 후보 하나를 방에
+      // *제출*하던 단계가 없어졌다 — 체크를 방 전체가 공유하면서 방의 후보 목록이 처음부터
+      // 하나가 됐고, 그 목록은 위 `midpoint/current`에 있다(docs/midpoint-room-shared.md §0).
+      //
+      // 🔴 **2026-08-24에 완전히 닫았다** → 규칙을 안 쓰면 기본 거부.
+      //    읽는 코드도 쓰는 코드도 **하나도 없는데**(lib/·functions/ 전수 확인) 쓰기 문이
+      //    열려 있어서, 방 멤버가 아무도 안 읽는 문서를 필드 제한 없이 넣을 수 있었다.
+      //    피해는 저장 용량뿐이지만 열어 둘 이유가 없다.
+      //
+      // ⚠️ `lib/features/room/midpoint_models.dart`의 `data['candidates']`는 **이 컬렉션이
+      //    아니라** `midpoint/current` 문서 안의 필드다. 이름만 같다.
+      //
+      // 옛 방에 문서가 남아 있어도 아무도 읽지 않아 오류가 나지 않는다. 정리는 `leaveRoom`의
+      // `OWN_DOCUMENT_COLLECTIONS`가 계속 맡는다(admin SDK는 규칙을 우회한다).
+
+      // 계산 결과 캐시는 **함수만 쓴다**(admin SDK는 규칙을 우회한다).
+      // 규칙을 안 쓰면 기본 거부지만, 나중에 누가 "왜 못 읽지" 하고 열지 않도록 적어 둔다.
+      //   rooms/{roomId}/results/{입력해시}  — 열면 남이 캐시를 위조해 가짜 후보를 심는다
+
+      // 하루 호출 카운터. **읽기만 연다.**
+      //
+      // 🔴 읽기를 여는 이유: 앱이 *"오늘 중간지점을 이미 찾았는지"* 를 알아야 버튼을
+      // 잠글 수 있다. 예전에는 못 읽어서 **한 번 눌러 거절당해 봐야** 잠겼고, 앱을 껐다
+      // 켜면 그 기억이 사라져 다시 눌리게 됐다(2026-08-21).
+      //
+      // 🔴 쓰기는 계속 막는다 — 열면 카운터를 0으로 되돌려 상한을 뚫는다.
+      // (`count`는 경로 조회 30회, `midpointCount`는 중간지점 계산 1회 — 필드가 다르다)
+      match /usage/{date} {
+        allow get, list: if signedIn() && isMemberOf(roomId);
+      }
+
+      // **추천** — 문서 ID가 uid라 한 사람의 추천이 한 문서에 모인다(ERD).
+      // 추천은 바꿀 수 있고, 방 멤버끼리 서로 보인다(클라이언트가 집계).
+      //
+      // 🔴 **복수 추천이되 3곳까지다**(팀 결정 2026-08-19). `candidateId` 하나에서
+      // `candidateIds` 배열로 바뀌었고, 크기를 여기서 지킨다([maxRecommendations]).
+      //
+      // 2026-08-19: `status`를 아무도 안 바꿔 실질적으로 닫혀 있던 문이 열렸다 —
+      // `saveMidpoint`가 후보를 저장할 때 VOTING으로 올린다([isVotingOpen]).
+      match /votes/{voterUid} {
+        allow read: if signedIn() && isMemberOf(roomId);
+
+        allow create, update: if signedIn()
+                              && voterUid == me()
+                              && isMemberOf(roomId)
+                              && isVotingOpen(roomId)
+                              && request.resource.data.candidateIds is list
+                              && request.resource.data.candidateIds.size() <= maxRecommendations();
+
+        // 추천을 전부 푼 상태는 **빈 배열**이다 — 문서를 지우지 않으므로 삭제는 기본 거부다.
+      }
+
+      // 추천장소. 함수가 채우고 멤버가 읽을 **예정이었다.**
+      //
+      // ⚠️ 지금은 **읽는 코드도 쓰는 코드도 없다**(2026-08-24 전수 확인 — lib/·functions/에
+      //    등장하는 것은 leave_room.js의 주석 한 줄뿐이다). 기능이 붙기 전까지 규칙만 열려
+      //    있는 셈인데, 열어 둬도 읽을 문서가 없어 피해는 없다.
+      //
+      // 열어 둔 채로 남기는 이유: 이 규칙은 **함수가 채우고 멤버가 읽는다**는 설계를 적어
+      // 둔 것이고(docs/erd.md), 기능을 붙일 때 다시 판단할 자리다. `candidates`와 달리
+      // **쓰기 문이 없어** 지금 열려 있어도 남이 심을 수 있는 것이 없다.
+      match /nearbyPlaces/{placeId} {
+        allow read: if signedIn() && isMemberOf(roomId);
+      }
+    }
+
+    // 전역 이동시간 캐시. **함수 전용**이다 — 방과 무관하게 재사용되므로 여기 열면
+    // 남의 방 참여자들이 어디서 어디로 가는지가 다 보인다. (docs/midpoint.md §6-1)
+    // 규칙을 안 쓰면 기본 거부지만, 의도적인 차단임을 남긴다.
+    match /travelTimeCache/{cacheId} {
+      allow read, write: if false;
+    }
+
+    // 전역 경로선 캐시(`getRoutes`). 위와 **같은 이유로 함수 전용**이고, 담는 내용은
+    // 오히려 더 민감하다 — 시간 하나가 아니라 **실제 이동 경로 좌표**가 들어 있어서
+    // 열면 남이 어디를 거쳐 가는지까지 보인다. (docs/route.md §4-1)
+    match /routeCache/{cacheId} {
+      allow read, write: if false;
+    }
+
+    // 좌표·정류장 이름 → 서울 stId / TAGO nodeid 영구 매핑(`getArrivals`).
+    // 함수가 외부 공급자를 다시 찾지 않도록 공유하지만, 클라이언트가 값을 바꾸면 엉뚱한
+    // 정류장의 도착정보를 보여주게 된다. 읽기·쓰기 모두 함수만 한다.
+    match /busStopCache/{cacheId} {
+      allow read, write: if false;
+    }
+
+    // 방 밖(장소검색 탭) 계산의 결과 캐시와 하루 카운터. **함수 전용**이다.
+    //
+    // 🔴 이 경로에는 로그인이 없어서(팀 결정 2026-08-13) 카운터가 유일한 쿼터 방어다 —
+    // 열면 0으로 되돌려 상한을 뚫는다. 결과 캐시를 열면 가짜 후보를 심을 수 있다.
+    // (midpoint.js의 `ADHOC_DAILY_CALL_LIMIT`)
+    match /adhocResults/{cacheId} {
+      allow read, write: if false;
+    }
+
+    match /adhocUsage/{dateKey} {
+      allow read, write: if false;
+    }
+
+    // 초대코드 → roomId 예약. **함수 전용**이다(`createRoom`·`joinRoomByCode`).
+    //
+    // 🔴 **읽기를 열면 방 열거가 그대로 부활한다** — 문서 ID가 곧 초대코드라, 목록을
+    // 훑으면 모든 방의 코드가 나온다. 코드로 방을 찾는 일은 `joinRoomByCode` 함수가
+    // 대신 하고 결과도 roomId를 돌려주지 않는다(room_write.js).
+    //
+    // 🔴 쓰기를 열면 남의 코드를 자기 방으로 돌려놓아 **입장을 가로챌 수 있다.**
+    match /roomInviteCodes/{inviteCode} {
+      allow read, write: if false;
+    }
+
+    // uid별 호출 카운터. **함수 전용**이다 — 열면 0으로 되돌려 상한을 뚫는다.
+    // (rate_limit.js — 초대코드 대입을 막는 유일한 문턱이다)
+    match /rateLimits/{key} {
+      allow read, write: if false;
+    }
+  }
+}
