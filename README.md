@@ -2,7 +2,9 @@
 
 > 실제 이동시간과 참여자 간 공정성을 함께 고려하는 모임 중간지점 추천 앱
 
-[팀 프로젝트 저장소](https://github.com/miping-team/miping) · [개인 GitHub](https://github.com/zooomin6)
+[담당 코드 발췌](code/) · [개인 GitHub](https://github.com/zooomin6)
+
+팀 저장소는 비공개입니다. 제가 작성한 코드는 [`code/`](code/) 아래에 옮겨두었습니다.
 
 ## 프로젝트 소개
 
@@ -35,7 +37,11 @@ Java·Spring Boot로 백엔드 기본기를 쌓은 뒤 MiPing에서는 Flutter �
 | 대표 직접 구현 | 약속 이름·날짜·시간, 참석 초기화, 위치 재사용, 계산 기준 연결 | 방과 약속의 생명주기를 분리하고 48개 파일의 관련 코드·테스트·문서 정비 |
 | 품질·협업 | ERD·API 계약, 단위·위젯·Repository·규칙 테스트, 통합 회귀 검증 | 정적 분석과 전체 Flutter 테스트 통과 |
 
-대표 변경: [모임 약속 및 참석 흐름](https://github.com/miping-team/miping/commit/18f3907)
+대표 변경 — 모임 약속 및 참석 흐름 (팀 저장소 커밋 `18f3907`, 48개 파일). 이 중 제가 단독으로
+작성한 파일을 옮겨두었습니다: [meeting_dialog.dart](code/lib/features/room/meeting_dialog.dart) ·
+[route_models.dart](code/lib/features/room/route_models.dart) ·
+[route_labels.dart](code/lib/features/room/route_labels.dart) ·
+[firestore.rules](code/firestore.rules) · [rules.test.mjs](code/rules-test/rules.test.mjs)
 
 ## 해결하려던 문제
 
