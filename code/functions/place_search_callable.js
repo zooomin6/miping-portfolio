@@ -7,7 +7,7 @@
  */
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 
 import { PlaceSearchError, searchPlacesCore } from './place_search.js';
 import { callablePrincipal, chargeSharedDaily, RateLimitError } from './rate_limit.js';
@@ -29,7 +29,8 @@ export const searchPlaces = onCall(
             const db = getFirestore();
             return chargeSharedDaily(
               { ...args, sharedRef: db.collection('adhocUsage').doc(args.dateKey) },
-              { db },
+              // ⚠️ 빼먹으면 회원번호 해시 문서에 expiresAt이 안 들어가 TTL이 조용히 동작하지 않는다.
+              { db, timestampFromMillis: (ms) => Timestamp.fromMillis(ms) },
             );
           },
         },
